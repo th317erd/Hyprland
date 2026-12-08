@@ -119,6 +119,13 @@ void CMonitorStateTracker::add(PHLMONITOR mon) {
     if (!mon->m_enabled)
         return;
 
+    // Some monitors disconnect and reconnect when receiving no signal (e.g. during dpms off).
+    // Re-apply dpms off so the hotplug doesn't override a user-initiated power-off.
+    if (!mon->m_isUnsafeFallback && !g_pCompositor->m_dpmsStateOn) {
+        mon->setDPMS(false);
+        return;
+    }
+
     // ready to process if we have a real monitor
 
     if ((!g_pHyprRenderer->m_mostHzMonitor || mon->m_refreshRate > g_pHyprRenderer->m_mostHzMonitor->m_refreshRate) && mon->m_enabled)
