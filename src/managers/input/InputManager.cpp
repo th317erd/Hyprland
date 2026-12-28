@@ -1,4 +1,5 @@
 #include "InputManager.hpp"
+#include "../../helpers/StartupCursor.hpp"
 #include "../../desktop/view/window/WindowPresentation.hpp"
 #include "../../Compositor.hpp"
 #include <aquamarine/output/Output.hpp>
@@ -84,6 +85,7 @@ CInputManager::CInputManager() {
             return;
 
         g_pHyprRenderer->setCursorFromName(m_cursorSurfaceInfo.name);
+        StartupCursor::reveal();
     });
 
     m_listeners.newIdleInhibitor = PROTO::idleInhibit->m_events.newIdleInhibitor.listen([this](const auto& data) { newIdleInhibitor(data); });
@@ -163,6 +165,7 @@ void CInputManager::onMouseMoved(IPointer::SMotionEvent e) {
     mouseMoveUnified(e.timeMs, false, e.mouse);
 
     m_lastCursorMovement.reset();
+    StartupCursor::reveal();
 
     m_lastInputTouch  = false;
     m_lastInputTablet = false;
@@ -182,6 +185,7 @@ void CInputManager::onMouseWarp(IPointer::SMotionAbsoluteEvent e) {
     mouseMoveUnified(e.timeMs, false, e.mouse);
 
     m_lastCursorMovement.reset();
+    StartupCursor::reveal();
 
     m_lastInputTouch  = false;
     m_lastInputTablet = false;
@@ -389,9 +393,11 @@ void CInputManager::mouseMoveUnified(uint32_t time, bool refocus, bool mouse, st
     }
 
     // if we are holding a pointer button,
-    // and we're not dnd-ing, don't refocus. Keep focus on last surface.
-    if (!overridePos.has_value() && !PROTO::data->dndActive() && !m_currentlyHeldButtons.empty() && Desktop::focusState()->surface() &&
-        Desktop::focusState()->surface()->m_mapped && g_pSeatManager->m_state.pointerFocus && !m_hardInput) {
+    // and we're not dnd-ing, don't refocus. Keep focus on last surface,
+    // whether or not anything holds keyboard focus: a press on a layer
+    // surface over an empty workspace is still an implicit grab.
+    if (!overridePos.has_value() && !PROTO::data->dndActive() && !m_currentlyHeldButtons.empty() && g_pSeatManager->m_state.pointerFocus &&
+        g_pSeatManager->m_state.pointerFocus->m_mapped && !m_hardInput) {
         foundSurface = g_pSeatManager->m_state.pointerFocus.lock();
 
         // IME popups aren't desktop-like elements
@@ -796,6 +802,7 @@ void CInputManager::processMouseRequest(const CSeatManager::SSetCursorEvent& eve
         return;
 
     g_pHyprRenderer->setCursorSurface(m_cursorSurfaceInfo.wlSurface, event.hotspot.x, event.hotspot.y);
+    StartupCursor::reveal();
 }
 
 void CInputManager::restoreCursorIconToApp() {

@@ -147,8 +147,10 @@ SRenderResult CHyprGLRenderer::endRender(const std::function<void()>& renderingD
     finishRender();
     finished = true;
 
-    if (mode == RENDER_MODE_FULL_FAKE)
+    if (mode == RENDER_MODE_FULL_FAKE) {
+        releasePendingBufferUses();
         return result;
+    }
 
     if (!explicitSyncSupported()) {
         LOG(Log::TRACE, "renderer: Explicit sync unsupported, falling back to implicit in endRender");
@@ -209,10 +211,34 @@ SRenderResult CHyprGLRenderer::endRender(const std::function<void()>& renderingD
 }
 
 void CHyprGLRenderer::abortRender() {
-    // Immediate draws may already have sampled these buffers. A later submission
-    // (or shutdown) must synchronize them, without reporting a completed frame.
+    // Immediate draws may already have sampled these buffers. Fence them without reporting a completed frame.
     mergeSurfaceBufferUses(m_pendingBufferUses, m_context.m_usedAsyncBuffers);
     IHyprRenderer::abortRender();
+    releasePendingBufferUses();
+}
+
+void CHyprGLRenderer::releasePendingBufferUses() {
+    // Fence these now instead of waiting for the next presented frame: with every output DPMS-off
+    // no frame comes, while unmap snapshots keep sampling buffers, so clients never got them back.
+    if (m_pendingBufferUses.empty())
+        return;
+
+    g_pHyprOpenGL->makeEGLCurrent();
+    auto uses = std::exchange(m_pendingBufferUses, {});
+    // Same release path as endRender.
+    if (explicitSyncSupported()) {
+        auto eglSync = createSyncFDManager();
+        if (eglSync && eglSync->isValid()) {
+            auto completionFD = eglSync->fd().duplicate();
+            if (completionFD.isValid() && attachSurfaceBufferReleaseFences(uses, eglSync->fd())) {
+                eglSync.reset();
+                releaseSurfaceBuffersOnReadable(std::move(completionFD), std::move(uses), nullptr);
+                return;
+            }
+        }
+    }
+
+    glFinish(); // no usable fence: wait for the GPU, then drop the locks
 }
 
 void CHyprGLRenderer::renderOffToMain(CRenderContext& ctx, SP<IFramebuffer> off) {

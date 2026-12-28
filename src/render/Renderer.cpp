@@ -39,6 +39,7 @@
 #include "../desktop/DesktopTypes.hpp"
 #include "../event/EventBus.hpp"
 #include "../helpers/CursorShapes.hpp"
+#include "../helpers/StartupCursor.hpp"
 #include "../helpers/MainLoopExecutor.hpp"
 #include "../output/Monitor.hpp"
 #include "../output/OutputCommitCoordinator.hpp"
@@ -54,6 +55,7 @@
 #include "scene/MonitorScene.hpp"
 #include "scene/SceneSelection.hpp"
 #include "SceneResources.hpp"
+#include "StartupHold.hpp"
 #include "../debug/log/Logger.hpp"
 #include "../protocols/ColorManagement.hpp"
 #include "../protocols/types/ContentType.hpp"
@@ -97,6 +99,9 @@ static int cursorTicker(void* data) {
 
 IHyprRenderer::IHyprRenderer() {
     m_globalTimer.reset();
+
+    // before the compositor sets its first cursor, so that one is never shown
+    m_cursorHidden = StartupCursor::hidden();
 
     if (g_pCompositor->m_aqBackend->hasSession()) {
         size_t drmDevices = 0;
@@ -2296,8 +2301,13 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
         if (once) {
             Event::bus()->m_events.start.emit();
             once = false;
+            startupHold()->start();
         }
     }
+
+    // after this frame's animation tick, so a layer that just turned opaque is drawn as such
+    if (startupHold()->holds(pMonitor))
+        return;
 
     if (pMonitor->m_scheduledRecalc) {
         pMonitor->m_scheduledRecalc = false;
@@ -3215,7 +3225,7 @@ void IHyprRenderer::ensureCursorRenderingMode() {
     m_cursorHiddenByCondition =
         m_cursorHiddenConditions.hiddenOnTimeout || m_cursorHiddenConditions.hiddenOnTouch || m_cursorHiddenConditions.hiddenOnTablet || m_cursorHiddenConditions.hiddenOnKeyboard;
 
-    const bool HIDE = m_cursorHiddenByCondition || (*PINVISIBLE != 0) || PROTO::inputCapture->isCaptured();
+    const bool HIDE = m_cursorHiddenByCondition || (*PINVISIBLE != 0) || PROTO::inputCapture->isCaptured() || StartupCursor::hidden();
 
     if (HIDE == m_cursorHidden)
         return;

@@ -55,6 +55,7 @@ namespace Render::GL {
 
       private:
         void                 preRender(PHLMONITOR pMonitor);
+        void                 releasePendingBufferUses();
         void                 renderOffToMain(CRenderContext& ctx, SP<IFramebuffer> off) override;
         SP<IRenderbuffer>    getOrCreateRenderbufferInternal(SP<Aquamarine::IBuffer> buffer, uint32_t fmt) override;
         bool                 beginRenderInternal(CRenderContext& ctx, PHLMONITOR pMonitor, CRegion& damage, bool simple = false) override;

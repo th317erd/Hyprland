@@ -63,6 +63,7 @@
 #include <hyprutils/utils/ScopeGuard.hpp>
 #include <cstring>
 #include <climits>
+#include <cmath>
 #include <optional>
 #include <ranges>
 #include <vector>
@@ -81,8 +82,12 @@ constexpr const char* drmFormatToString(uint32_t drmFormat) {
     switch (drmFormat) {
         case DRM_FORMAT_XRGB2101010: return "DRM_FORMAT_XRGB2101010";
         case DRM_FORMAT_XBGR2101010: return "DRM_FORMAT_XBGR2101010";
+        case DRM_FORMAT_ARGB2101010: return "DRM_FORMAT_ARGB2101010";
+        case DRM_FORMAT_ABGR2101010: return "DRM_FORMAT_ABGR2101010";
         case DRM_FORMAT_XRGB8888: return "DRM_FORMAT_XRGB8888";
         case DRM_FORMAT_XBGR8888: return "DRM_FORMAT_XBGR8888";
+        case DRM_FORMAT_ARGB8888: return "DRM_FORMAT_ARGB8888";
+        case DRM_FORMAT_ABGR8888: return "DRM_FORMAT_ABGR8888";
         default: return "Invalid";
     }
 }
@@ -117,8 +122,12 @@ void CMonitor::onConnect(bool noRule) {
     Event::bus()->m_events.monitor.preAdded.emit(m_self.lock());
     CScopeGuard x = {[]() { State::monitorLayoutController()->arrange(); }};
 
-    m_zoomAnimProgress->setValueAndWarp(0.F);
-    m_zoomAnimFrameCounter = 0;
+    // With monitorAdded or all animations disabled, start at normal size: the 5-frame buffer
+    // in onPresented only delays the zoom-in, and would otherwise draw 5 frames magnified.
+    static auto PANIMENABLED = CConfigValue<Config::INTEGER>("animations:enabled");
+    const bool  ZOOMIN       = *PANIMENABLED && m_zoomAnimProgress->enabled();
+    m_zoomAnimProgress->setValueAndWarp(ZOOMIN ? 0.F : 1.F);
+    m_zoomAnimFrameCounter = ZOOMIN ? 0 : 5;
 
     g_pEventLoopManager->doLater([] {
         State::Workspace::placementController()->ensurePersistentWorkspacesPresent(
@@ -511,6 +520,24 @@ static NColorManagement::eTransferFunction chooseTF(NTransferFunction::eTF tf) {
     }
 }
 
+// EDID primaries describe a colour space only when every point has y > 0 and the red, green
+// and blue points span a triangle. Some sinks send zeros instead (the M5 Pro OLED MacBook's
+// display controller on firmware 27.2 does): built into a conversion matrix, they invert to
+// NaN, and the final colour-management pass writes every frame black.
+static bool usableEDIDPrimaries(const std::optional<Aquamarine::IOutput::SChromaticityCoords>& coords) {
+    if (!coords.has_value())
+        return false;
+
+    const auto& c = *coords;
+    for (const auto& p : {c.red, c.green, c.blue, c.white}) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || p.y <= 0.0)
+            return false;
+    }
+
+    const double area = (c.green.x - c.red.x) * (c.blue.y - c.red.y) - (c.green.y - c.red.y) * (c.blue.x - c.red.x);
+    return std::isfinite(area) && std::abs(area) > 1e-6;
+}
+
 void CMonitor::applyCMType(NCMType::eCMType cmType, NTransferFunction::eTF cmSdrEotf) {
     // SDR presets must not carry EDID HDR metadata, or clients see headroom an SDR transfer function can't encode
     const bool                                                        hdrPreset           = cmType == NCMType::CM_HDR || cmType == NCMType::CM_HDR_EDID;
@@ -606,7 +633,11 @@ bool CMonitor::applyMonitorRuleSoft(Config::CMonitorRule&& pMonitorRule) {
         m_cmType = m_activeMonitorRule.m_cmType;
         switch (m_cmType) {
             case NCMType::CM_AUTO: m_cmType = m_enabled10bit && supportsWideColor() ? NCMType::CM_WIDE : NCMType::CM_SRGB; break;
-            case NCMType::CM_EDID: m_cmType = m_output->parsedEDID.chromaticityCoords.has_value() ? NCMType::CM_EDID : NCMType::CM_SRGB; break;
+            case NCMType::CM_EDID:
+                if (m_output->parsedEDID.chromaticityCoords.has_value() && !usableEDIDPrimaries(m_output->parsedEDID.chromaticityCoords))
+                    LOG(Log::WARN, "Monitor {}: the EDID primaries are degenerate, using sRGB instead of the edid preset", m_name);
+                m_cmType = usableEDIDPrimaries(m_output->parsedEDID.chromaticityCoords) ? NCMType::CM_EDID : NCMType::CM_SRGB;
+                break;
             case NCMType::CM_HDR:
             case NCMType::CM_HDR_EDID: m_cmType = supportsHDR() ? m_cmType : NCMType::CM_SRGB; break;
             default: break;
@@ -802,7 +833,21 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
     m_customDrmMode = {};
     m_currentMode   = nullptr;
 
-    const auto initialFormat = m_drmFormat != DRM_FORMAT_INVALID ? m_drmFormat : DRM_FORMAT_XRGB8888;
+    const auto renderFormats   = m_output->getRenderFormats();
+    auto       formatSupported = [&](uint32_t fmt) {
+        return std::ranges::any_of(renderFormats, [fmt](const auto& rf) { return rf.drmFormat == fmt; });
+    };
+    auto initialFormat = m_drmFormat != DRM_FORMAT_INVALID ? m_drmFormat : DRM_FORMAT_XRGB8888;
+    if (!renderFormats.empty() && !formatSupported(initialFormat)) {
+        static constexpr auto initialCandidates =
+            std::to_array<uint32_t>({DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888});
+        for (auto fmt : initialCandidates) {
+            if (formatSupported(fmt)) {
+                initialFormat = fmt;
+                break;
+            }
+        }
+    }
     m_output->state->setFormat(initialFormat);
     m_prevDrmFormat = m_drmFormat;
     m_drmFormat     = initialFormat;
@@ -923,8 +968,10 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
 
     m_output->state->setMaxBpc(RULE->m_enable10bit ? 10 : 8);
 
-    static constexpr auto formats10bit = std::to_array<uint32_t>({DRM_FORMAT_XRGB2101010, DRM_FORMAT_XBGR2101010});
-    static constexpr auto formats8bit  = std::to_array<uint32_t>({DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888});
+    static constexpr auto formats10bit =
+        std::to_array<uint32_t>({DRM_FORMAT_XRGB2101010, DRM_FORMAT_XBGR2101010, DRM_FORMAT_ARGB2101010, DRM_FORMAT_ABGR2101010});
+    static constexpr auto formats8bit =
+        std::to_array<uint32_t>({DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888});
 
     const bool            set10bit = RULE->m_enable10bit && trySetFormat(formats10bit);
     if (!set10bit)
@@ -1448,6 +1495,16 @@ void CMonitor::setSpecialWorkspace(const PHLWORKSPACE& pWorkspace, bool noFocus)
 
     const auto POLDSPECIAL = m_activeSpecialWorkspace;
 
+    // refocus() leaves keyboard focus alone over a layer such as the wallpaper, which kept it on a window of the
+    // special workspace just hidden, so keys typed on an empty workspace went to a window nobody could see
+    const auto refocus = [&]() {
+        const auto PSURFACE = Desktop::focusState()->surface();
+        g_pInputManager->refocus();
+        if (const auto PWINDOW = Desktop::focusState()->window();
+            POLDSPECIAL && PWINDOW && PWINDOW->m_workspace == POLDSPECIAL && Desktop::focusState()->surface() == PSURFACE)
+            Desktop::focusState()->rawWindowFocus(nullptr, Desktop::FOCUS_REASON_TOGGLE_SPECIAL_WORKSPACE);
+    };
+
     setSpecialWorkspaceVisualState(!!pWorkspace);
 
     g_pHyprRenderer->damageMonitor(m_self.lock());
@@ -1480,7 +1537,7 @@ void CMonitor::setSpecialWorkspace(const PHLWORKSPACE& pWorkspace, bool noFocus)
             if (const auto PLAST = m_activeWorkspace->getLastFocusedWindow(); PLAST)
                 Desktop::focusState()->fullWindowFocus(PLAST, Desktop::FOCUS_REASON_TOGGLE_SPECIAL_WORKSPACE);
             else
-                g_pInputManager->refocus();
+                refocus();
         }
 
         Animation::Workspace::setFullscreenFadeAnimation(
@@ -1590,7 +1647,7 @@ void CMonitor::setSpecialWorkspace(const PHLWORKSPACE& pWorkspace, bool noFocus)
         if (const auto PLAST = pWorkspace->getLastFocusedWindow(); PLAST)
             Desktop::focusState()->fullWindowFocus(PLAST, Desktop::FOCUS_REASON_TOGGLE_SPECIAL_WORKSPACE);
         else
-            g_pInputManager->refocus();
+            refocus();
     }
 
     IPC::Socket2::sock()->postEvent({"activespecial", std::format("{},{}", pWorkspace->addressableName(), m_name)});
@@ -2348,7 +2405,9 @@ float CMonitor::maxCLL() {
 }
 
 bool CMonitor::wantsWideColor() {
-    return supportsWideColor() && (wantsHDR() || m_imageDescription->value().primariesNamed == CM_PRIMARIES_BT2020);
+    // The EDID preset names BT.2020 without setting it: it renders in the display's own primaries, which the display takes as its default
+    const auto& desc = m_imageDescription->value();
+    return supportsWideColor() && (wantsHDR() || (desc.primariesNameSet && desc.primariesNamed == CM_PRIMARIES_BT2020));
 }
 
 bool CMonitor::wantsHDR() {
@@ -2386,7 +2445,7 @@ std::optional<NColorManagement::PImageDescription> CMonitor::getAutoHDRImageDesc
 }
 
 NColorManagement::SPCPRimaries CMonitor::getMasteringPrimaries() {
-    return m_output->parsedEDID.chromaticityCoords.has_value() ?
+    return usableEDIDPrimaries(m_output->parsedEDID.chromaticityCoords) ?
         NColorManagement::SPCPRimaries{
             .red   = {.x = m_output->parsedEDID.chromaticityCoords->red.x, .y = m_output->parsedEDID.chromaticityCoords->red.y},
             .green = {.x = m_output->parsedEDID.chromaticityCoords->green.x, .y = m_output->parsedEDID.chromaticityCoords->green.y},
@@ -2408,7 +2467,7 @@ NColorManagement::PImageDescription CMonitor::getHDRImageDescription(NCMType::eC
     const auto& defaultHDR         = DEFAULT_HDR_IMAGE_DESCRIPTION->value();
     const bool  edidPrimaries      = cmType == NCMType::CM_HDR_EDID;
     const auto  primaries =
-        edidPrimaries && m_output->parsedEDID.chromaticityCoords.has_value() ? masteringPrimaries : NColorManagement::getPrimaries(NColorManagement::CM_PRIMARIES_BT2020);
+        edidPrimaries && usableEDIDPrimaries(m_output->parsedEDID.chromaticityCoords) ? masteringPrimaries : NColorManagement::getPrimaries(NColorManagement::CM_PRIMARIES_BT2020);
 
     return CImageDescription::from({
         .transferFunction    = NColorManagement::CM_TRANSFER_FUNCTION_ST2084_PQ,
@@ -2432,7 +2491,7 @@ uint32_t CMonitor::getPreferredReadFormat() {
 
     if (*PFORCE8BIT)
         if (monFmt == DRM_FORMAT_BGRA1010102 || monFmt == DRM_FORMAT_ARGB2101010 || monFmt == DRM_FORMAT_XRGB2101010 || monFmt == DRM_FORMAT_BGRX1010102 ||
-            monFmt == DRM_FORMAT_XBGR2101010)
+            monFmt == DRM_FORMAT_XBGR2101010 || monFmt == DRM_FORMAT_ABGR2101010)
             monFmt = DRM_FORMAT_XRGB8888;
 
     return monFmt;
