@@ -1920,7 +1920,8 @@ void CWindow::unmanagedSetGeometry(const CBox& box) {
         // animated effects, like shadows, briefly at the old geometry as phantoms.
         layoutTarget()->warpPositionSize();
 
-        m_workspace = State::monitorState()->query().vec(m_realPosition->value() + m_realSize->value() / 2.f).run()->m_activeWorkspace;
+        if (const auto PMONITOR = State::monitorState()->query().vec(m_realPosition->value() + m_realSize->value() / 2.f).run())
+            m_workspace = PMONITOR->m_activeWorkspace;
 
         Desktop::windowState()->raise(m_self.lock());
         m_presentation->updateDecorations();
