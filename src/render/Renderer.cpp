@@ -1797,7 +1797,11 @@ void IHyprRenderer::renderLockscreen(CRenderContext& ctx, PHLMONITOR pMonitor, c
         renderSessionLockPrimer(ctx, pMonitor);
 
     const auto PSLS              = g_pSessionLockManager->getSessionLockSurfaceForMonitor(pMonitor->m_id);
-    const bool RENDERLOCKMISSING = (PSLS.expired() || g_pSessionLockManager->clientDenied()) && g_pSessionLockManager->shallConsiderLockMissing();
+    // A locked client can temporarily have no lock surface for a monitor that just
+    // reconnected after DPMS/display wake. Keep the monitor black while waiting for
+    // the client to create the new surface instead of briefly showing lockdead.
+    const bool LOCK_CLIENT_ALIVE = g_pSessionLockManager->clientLocked() && !g_pSessionLockManager->clientDenied();
+    const bool RENDERLOCKMISSING = !LOCK_CLIENT_ALIVE && (PSLS.expired() || g_pSessionLockManager->clientDenied()) && g_pSessionLockManager->shallConsiderLockMissing();
 
     ensureLockTexturesRendered(RENDERLOCKMISSING);
 
